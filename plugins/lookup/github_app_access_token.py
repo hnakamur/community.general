@@ -36,8 +36,25 @@ options:
       - As of 2023-12-24, this can be found at Settings page > Integrations > Application. The last part of the URL in the
         configure button is the installation ID.
       - Alternatively, you can use PyGithub (U(https://github.com/PyGithub/PyGithub)) to get your installation ID.
-    required: true
+      - If not specified, O(owner) and O(repo) must be specified, and the installation ID is retrieved with the
+        C(GET /repos/{owner}/{repo}/installation) endpoint.
+      - This option must not be specified together with O(owner) or O(repo).
+      - The ability to omit O(installation_id) has been added in community.general 14.2.0.
     type: str
+  owner:
+    description:
+      - The owner of the repository to get the installation for.
+      - Required if O(installation_id) is not specified.
+      - Must not be specified if O(installation_id) is specified.
+    type: str
+    version_added: 14.2.0
+  repo:
+    description:
+      - The name of the repository to get the installation for.
+      - Required if O(installation_id) is not specified.
+      - Must not be specified if O(installation_id) is specified.
+    type: str
+    version_added: 14.2.0
   private_key:
     description:
       - GitHub App private key in PEM file format as string.
@@ -79,6 +96,16 @@ EXAMPLES = r"""
     github_token: >-
       {{ lookup('community.general.github_app_access_token', key_path='/home/to_your/key',
                 client_id='Iv1.a1b2c3d4e5f6g7h8', installation_id='64209') }}
+
+- name: Get access token by looking up the installation ID from a repository
+  ansible.builtin.git:
+    repo: >-
+      https://x-access-token:{{ github_token }}@github.com/hidden_user/super-secret-repo.git
+    dest: /srv/checkout
+  vars:
+    github_token: >-
+      {{ lookup('community.general.github_app_access_token', key_path='/home/to_your/key',
+                app_id='123456', owner='hidden_user', repo='super-secret-repo') }}
 """
 
 RETURN = r"""
@@ -183,38 +210,68 @@ def encode_jwt(app_id, private_key_obj, exp=600):
         raise AnsibleError(f"Error while encoding jwt: {e}") from e
 
 
+def get_error_body(e):
+    try:
+        error_body = json.loads(e.read().decode())
+        display.vvv(f"Error returned: {error_body}")
+        return error_body
+    except Exception:
+        return {}
+
+
+def parse_json_response(response):
+    try:
+        return json.loads(response.read().decode("utf-8"))
+    except json.decoder.JSONDecodeError as e:
+        raise AnsibleError(f"Error while decoding JSON response from github: {e}") from e
+
+
+def build_headers(generated_jwt):
+    return {
+        "Authorization": f"Bearer {generated_jwt}",
+        "Accept": "application/vnd.github.v3+json",
+    }
+
+
+def get_installation_id(generated_jwt, owner, repo, api_base):
+    base = api_base.rstrip("/")
+    github_url = f"{base}/repos/{owner}/{repo}/installation"
+    try:
+        response = open_url(github_url, headers=build_headers(generated_jwt), method="GET")
+    except HTTPError as e:
+        error_body = get_error_body(e)
+        if e.code == HTTPStatus.NOT_FOUND:
+            raise AnsibleError(
+                "Github return error. Please confirm your owner and repo values are valid"
+                " and that the GitHub App is installed on the repository"
+            ) from e
+        elif e.code == HTTPStatus.UNAUTHORIZED:
+            raise AnsibleError("Github return error. Please confirm your private key is valid") from e
+        raise AnsibleError(f"Unexpected data returned: {e} -- {error_body}") from e
+    return parse_json_response(response)["id"]
+
+
 def post_request(generated_jwt, installation_id, api_base):
     base = api_base.rstrip("/")
     github_url = f"{base}/app/installations/{installation_id}/access_tokens"
 
-    headers = {
-        "Authorization": f"Bearer {generated_jwt}",
-        "Accept": "application/vnd.github.v3+json",
-    }
     try:
-        response = open_url(github_url, headers=headers, method="POST")
+        response = open_url(github_url, headers=build_headers(generated_jwt), method="POST")
     except HTTPError as e:
-        try:
-            error_body = json.loads(e.read().decode())
-            display.vvv(f"Error returned: {error_body}")
-        except Exception:
-            error_body = {}
+        error_body = get_error_body(e)
         if e.code == HTTPStatus.NOT_FOUND:
             raise AnsibleError("Github return error. Please confirm your installation_id value is valid") from e
         elif e.code == HTTPStatus.UNAUTHORIZED:
             raise AnsibleError("Github return error. Please confirm your private key is valid") from e
         raise AnsibleError(f"Unexpected data returned: {e} -- {error_body}") from e
-    response_body = response.read()
-    try:
-        json_data = json.loads(response_body.decode("utf-8"))
-    except json.decoder.JSONDecodeError as e:
-        raise AnsibleError(f"Error while dencoding JSON respone from github: {e}") from e
-    return json_data.get("token")
+    return parse_json_response(response).get("token")
 
 
-def get_token(key_path, app_id, installation_id, private_key, github_url, expiry=600):
+def get_token(key_path, app_id, installation_id, owner, repo, private_key, github_url, expiry=600):
     jwk = read_key(key_path, private_key)
     generated_jwt = encode_jwt(app_id, jwk, exp=expiry)
+    if installation_id is None:
+        installation_id = get_installation_id(generated_jwt, owner, repo, github_url)
     return post_request(generated_jwt, installation_id, github_url)
 
 
@@ -236,10 +293,21 @@ class LookupModule(LookupBase):
         if self.get_option("key_path") and self.get_option("private_key"):
             raise AnsibleOptionsError("key_path and private_key are mutually exclusive")
 
+        installation_id = self.get_option("installation_id")
+        owner = self.get_option("owner")
+        repo = self.get_option("repo")
+        if installation_id is None:
+            if not owner or not repo:
+                raise AnsibleOptionsError("owner and repo are required when installation_id is not specified")
+        elif owner is not None or repo is not None:
+            raise AnsibleOptionsError("installation_id is mutually exclusive with owner and repo")
+
         t = get_token(
             self.get_option("key_path"),
             self.get_option("app_id"),
-            self.get_option("installation_id"),
+            installation_id,
+            owner,
+            repo,
             self.get_option("private_key"),
             self.get_option("github_url"),
             self.get_option("token_expiry"),
